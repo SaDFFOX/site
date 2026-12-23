@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Custom Character Sheet</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<style>
+  :root { --bg:#1e1e2e; --panel:#2a2a3d; --accent:#7c5cff; --text:#e0e0f0; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:12px 20px; background:var(--panel); display:flex; gap:10px; align-items:center; flex-wrap:wrap; position:sticky; top:0; z-index:50; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  button { background:var(--accent); color:#fff; border:none; padding:8px 14px; border-radius:6px; cursor:pointer; font-size:14px; }
+  button.sec { background:#444; }
+  button:hover { opacity:.85; }
+  #sheet { max-width:900px; margin:20px auto; background:#fff; color:#111; padding:30px; border-radius:8px; position:relative; }
+  .field-row { display:flex; gap:10px; margin-bottom:8px; align-items:center; }
+  .field-row input[type=text] { flex:1; padding:6px 8px; border:1px solid #ccc; border-radius:4px; font-size:14px; }
+  .field-row .label { width:140px; font-weight:600; font-size:14px; }
+  .field-row .del { background:#c33; padding:4px 8px; font-size:12px; }
+  #addField { margin-top:10px; }
+  #photoBox { margin-top:20px; position:relative; display:inline-block; }
+  #photoCanvas { max-width:300px; border:1px solid #ccc; display:block; }
+  #drawCanvas { position:absolute; top:0; left:0; cursor:crosshair; }
+  .toolbar { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; align-items:center; }
+  .toolbar input[type=color] { width:40px; height:32px; padding:0; border:none; }
+  .toolbar input[type=range] { width:120px; }
+  #pdfPreview { display:none; }
+  h2 { margin:20px 0 10px; font-size:18px; border-bottom:2px solid var(--accent); padding-bottom:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛡️ Custom Sheet</h1>
+  <button onclick="addField()">+ Поле</button>
+  <button onclick="exportPDF()">⬇ PDF (редактируемый)</button>
+  <button class="sec" onclick="resetAll()">Сброс</button>
+</header>
+
+<div id="sheet">
+  <h2>Персонаж</h2>
+  <div id="fields"></div>
+
+  <h2>Фото / Портрет</h2>
+  <input type="file" id="photoInput" accept="image/*">
+  <div id="photoBox">
+    <canvas id="photoCanvas" width="300" height="300"></canvas>
+    <canvas id="drawCanvas" width="300" height="300"></canvas>
+  </div>
+  <div class="toolbar">
+    <label>Хромакей:
+      <input type="color" id="chromaColor" value="#00ff00">
+    </label>
+    <label>Допуск: <input type="range" id="chromaTol" min="0" max="150" value="60"></label>
+    <button class="sec" onclick="applyChroma()">Применить</button>
+    <button class="sec" onclick="clearChroma()">Сбросить фон</button>
+  </div>
+  <div class="toolbar">
+    <label>Кисть: <input type="color" id="brushColor" value="#000000"></label>
+    <label>Размер: <input type="range" id="brushSize" min="1" max="30" value="3"></label>
+    <button class="sec" onclick="clearDraw()">Очистить рисунок</button>
+  </div>
+</div>
+
+<script>
+const sheet = document.getElementById('sheet');
+const fieldsEl = document.getElementById('fields');
+
+/* ---------- Кастомные поля ---------- */
+let fieldDefs = [
+  { label: 'Имя', value: '' },
+  { label: 'Мана', value: '10/10' },
+  { label: 'Ловкость', value: 'd20 + 2' },
+  { label: 'HP', value: '25' },
+];
+
+function renderFields() {
+  fieldsEl.innerHTML = '';
+  fieldDefs.forEach((f, i) => {
+    const row = document.createElement('div');
+    row.className = 'field-row';
+    row.innerHTML = `
+      <span class="label" contenteditable="true" data-i="${i}" data-k="label">${f.label}</span>
+      <input type="text" value="${f.value}" data-i="${i}" data-k="value">
+      <button class="del" onclick="delField(${i})">✕</button>
+    `;
+    fieldsEl.appendChild(row);
+  });
+  // слушатели
+  fieldsEl.querySelectorAll('input').forEach(inp => {
+    inp.oninput = e => fieldDefs[e.target.dataset.i].value = e.target.value;
+  });
+  fieldsEl.querySelectorAll('.label').forEach(lbl => {
+    lbl.oninput = e => fieldDefs[e.target.dataset.i].label = e.target.textContent;
+  });
+}
+function addField() { fieldDefs.push({ label: 'Новое поле', value: '' }); renderFields(); }
+function delField(i) { fieldDefs.splice(i, 1); renderFields(); }
+function resetAll() { if (confirm('Сбросить всё?')) location.reload(); }
+
+/* ---------- Фото + хромакей ---------- */
+const photoCanvas = document.getElementById('photoCanvas');
+const pctx = photoCanvas.getContext('2d', { willReadFrequently: true });
+let originalImage = null;
+
+document.getElementById('photoInput').onchange = e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => {
+    originalImage = img;
+    // вписать в 300x300
+    const scale = Math.min(300 / img.width, 300 / img.height);
+    const w = img.width * scale, h = img.height * scale;
+    photoCanvas.width = 300; photoCanvas.height = 300;
+    pctx.clearRect(0, 0, 300, 300);
+    pctx.drawImage(img, (300 - w) / 2, (300 - h) / 2, w, h);
+    document.getElementById('drawCanvas').width = 300;
+    document.getElementById('drawCanvas').height = 300;
+  };
+  img.src = URL.createObjectURL(file);
+};
+
+function hexToRgb(hex) {
+  const m = hex.replace('#', '');
+  const n = parseInt(m, 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+function applyChroma() {
+  if (!originalImage) return alert('Сначала загрузи фото');
+  const { r: tr, g: tg, b: tb } = hexToRgb(document.getElementById('chromaColor').value);
+  const tol = +document.getElementById('chromaTol').value;
+  // перерисовать оригинал, затем пройтись пикселями
+  const scale = Math.min(300 / originalImage.width, 300 / originalImage.height);
+  const w = originalImage.width * scale, h = originalImage.height * scale;
+  pctx.clearRect(0, 0, 300, 300);
+  pctx.drawImage(originalImage, (300 - w) / 2, (300 - h) / 2, w, h);
+  const imgData = pctx.getImageData(0, 0, 300, 300);
+  const d = imgData.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const dr = d[i] - tr, dg = d[i+1] - tg, db = d[i+2] - tb;
+    const dist = Math.sqrt(dr*dr + dg*dg + db*db);
+    if (dist < tol) d[i+3] = 0; // прозрачный
+  }
+  pctx.putImageData(imgData, 0, 0);
+}
+function clearChroma() {
+  if (!originalImage) return;
+  const scale = Math.min(300 / originalImage.width, 300 / originalImage.height);
+  const w = originalImage.width * scale, h = originalImage.height * scale;
+  pctx.clearRect(0, 0, 300, 300);
+  pctx.drawImage(originalImage, (300 - w) / 2, (300 - h) / 2, w, h);
+}
+
+/* ---------- Рисование ---------- */
+const drawCanvas = document.getElementById('drawCanvas');
+const dctx = drawCanvas.getContext('2d');
+let drawing = false;
+drawCanvas.addEventListener('mousedown', e => {
+  drawing = true;
+  dctx.strokeStyle = document.getElementById('brushColor').value;
+  dctx.lineWidth = +document.getElementById('brushSize').value;
+  dctx.lineCap = 'round';
+  dctx.beginPath();
+  dctx.moveTo(e.offsetX, e.offsetY);
+});
+drawCanvas.addEventListener('mousemove', e => {
+  if (!drawing) return;
+  dctx.lineTo(e.offsetX, e.offsetY);
+  dctx.stroke();
+});
+drawCanvas.addEventListener('mouseup', () => drawing = false);
+drawCanvas.addEventListener('mouseleave', () => drawing = false);
+function clearDraw() { dctx.clearRect(0, 0, 300, 300); }
+
+/* ---------- Экспорт в PDF с AcroForm-полями ---------- */
+async function exportPDF() {
+  // 1. Снимок листа (без интерактивных элементов — только визуал)
+  const canvas = await html2canvas(sheet, { scale: 2, backgroundColor: '#fff' });
+  const imgData = canvas.toDataURL('image/png');
+
+  // 2. Создаём PDF через jsPDF (A4, вписываем картинку)
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF('p', 'mm', 'a4');
+  const pageW = pdf.internal.pageSize.getWidth();
+  const pageH = pdf.internal.pageSize.getHeight();
+  const ratio = Math.min(pageW / canvas.width, pageH / canvas.height);
+  const imgW = canvas.width * ratio, imgH = canvas.height * ratio;
+  pdf.addImage(imgData, 'PNG', 0, 0, imgW, imgH);
+
+  // 3. Добавляем настоящие AcroForm-поля поверх (для редактирования в Acrobat)
+  // координаты считаем относительно листа
+  const sheetRect = sheet.getBoundingClientRect();
+  const pdfBytes = await pdf.output('arraybuffer');
+  const { PDFDocument, rgb } = PDFLib;
+  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const form = pdfDoc.getForm();
+  const page = pdfDoc.getPages()[0];
+  const { width: pw, height: ph } = page.getSize();
+
+  fieldsEl.querySelectorAll('input').forEach((inp, i) => {
+    const r = inp.getBoundingClientRect();
+    const x = ((r.left - sheetRect.left) / sheetRect.width) * pw;
+    const y = ph - ((r.bottom - sheetRect.top) / sheetRect.height) * ph;
+    const w = (r.width / sheetRect.width) * pw;
+    const h = (r.height / sheetRect.height) * ph;
+    const tf = form.createTextField('field_' + i);
+    tf.setText(fieldDefs[i]?.value || '');
+    tf.addToPage(page, { x, y, width: w, height: h });
+  });
+
+  const finalBytes = await pdfDoc.save();
+  const blob = new Blob([finalBytes], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'character-sheet.pdf'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+renderFields();
+</script>
+</body>
+</html>
